@@ -4,7 +4,7 @@ import { getSettings, updateSettings, isInside, enabledRoots, WEB_DIR, HF_MIRROR
 import { bus, snapshot, exclusive, isRunning, cancel, progress } from './events.ts';
 import { log } from './logger.ts';
 import { Router, HttpError, sse } from './http.ts';
-import { ensureOllama, ollamaVersion, ollamaLatestKnown, installedModels, hasModel, pullModel, upgradeOllama, isNetworkBlock } from './ollama.ts';
+import { ensureOllama, ollamaVersion, ollamaLatestRelease, usingBuiltInOllama, installedModels, hasModel, pullModel, isNetworkBlock } from './ollama.ts';
 import { helperAvailable } from './helper.ts';
 import { accessReport } from './permissions.ts';
 import { scanAll } from './scanner.ts';
@@ -47,6 +47,7 @@ export function buildRouter(): Router {
       ollama: {
         running: !!version,
         version,
+        builtIn: usingBuiltInOllama(),
         chatModel: { name: s.chatModel, installed: hasModel(models, s.chatModel) },
         embedModel: { name: s.embedModel, installed: hasModel(models, s.embedModel) },
       },
@@ -80,7 +81,7 @@ export function buildRouter(): Router {
   });
 
   // ---- setup ----
-  r.get('/api/setup/ollama-latest', async () => ({ installed: await ollamaVersion(), latest: await ollamaLatestKnown() }));
+  r.get('/api/setup/ollama-latest', async () => ({ installed: await ollamaVersion(), latest: await ollamaLatestRelease() }));
   r.post('/api/setup/start-ollama', async () => ({ version: await ensureOllama() }));
   r.post('/api/setup/pull', (req) => {
     const model = String(req.body?.model || '');
@@ -102,7 +103,6 @@ export function buildRouter(): Router {
       }
     });
   });
-  r.post('/api/setup/upgrade-ollama', () => background('pull', upgradeOllama));
   r.post('/api/open-privacy-settings', () => {
     execFile('/usr/bin/open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles']);
     return { ok: true };

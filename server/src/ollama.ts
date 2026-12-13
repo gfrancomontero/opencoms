@@ -1,22 +1,26 @@
 import fs from 'node:fs';
-import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { OLLAMA_URL, HF_MIRRORS, getSettings, updateSettings, type Settings } from './config.ts';
 import { log } from './logger.ts';
 import { progress } from './events.ts';
 
-const execFileP = promisify(execFile);
-
+// The copy inside OpenComs.app comes first; the others are for development builds.
 const OLLAMA_CANDIDATES = [
+  process.env.OPENCOMS_OLLAMA,
   '/opt/homebrew/bin/ollama',
   '/usr/local/bin/ollama',
   '/Applications/Ollama.app/Contents/Resources/ollama',
-];
+].filter((p): p is string => !!p);
 
 let child: ChildProcess | null = null;
 
 export function ollamaBinary(): string | undefined {
   return OLLAMA_CANDIDATES.find((p) => fs.existsSync(p));
+}
+
+/** True when OpenComs started its own built-in copy (rather than using an Ollama already running on this Mac). */
+export function usingBuiltInOllama(): boolean {
+  return !!child && !!process.env.OPENCOMS_OLLAMA;
 }
 
 export async function ollamaVersion(): Promise<string | null> {
@@ -34,7 +38,7 @@ export async function ensureOllama(): Promise<string> {
   const running = await ollamaVersion();
   if (running) return running;
   const bin = ollamaBinary();
-  if (!bin) throw new Error('Ollama is not installed. Run the installer, or: brew install ollama');
+  if (!bin) throw new Error('The AI engine is missing from this copy of OpenComs. Download OpenComs again.');
   log.info('Starting the local AI engine (Ollama)…');
   child = spawn(bin, ['serve'], {
     stdio: 'ignore',
@@ -107,30 +111,18 @@ export function isNetworkBlock(err: unknown): boolean {
   );
 }
 
-/** Newest Ollama version Homebrew knows about (local data; no network). */
-export async function ollamaLatestKnown(): Promise<string | null> {
+/** Newest Ollama release on GitHub. Only called when the user asks to check for updates. */
+export async function ollamaLatestRelease(): Promise<string | null> {
   try {
-    const { stdout } = await execFileP('/opt/homebrew/bin/brew', ['info', '--json=v2', 'ollama'], { timeout: 15000 });
-    return JSON.parse(stdout).formulae[0].versions.stable;
+    const r = await fetch('https://api.github.com/repos/ollama/ollama/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'OpenComs' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return null;
+    return ((await r.json()) as { tag_name: string }).tag_name.replace(/^v/, '');
   } catch {
     return null;
   }
-}
-
-/** Refresh Homebrew's package list and upgrade Ollama. Only on the user's click. */
-export async function upgradeOllama(): Promise<string> {
-  progress({ job: 'pull', phase: 'brew', current: 0, total: 1, message: 'Updating Ollama with Homebrew…' });
-  await execFileP('/opt/homebrew/bin/brew', ['update', '--quiet'], { timeout: 300000 });
-  await execFileP('/opt/homebrew/bin/brew', ['upgrade', 'ollama'], { timeout: 600000 }).catch((e) => {
-    if (!String(e.stderr).includes('already installed')) throw e;
-  });
-  if (child) {
-    child.kill('SIGTERM');
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  const v = await ensureOllama();
-  progress({ job: 'pull', phase: 'done', current: 1, total: 1, message: `Ollama is up to date (${v})`, done: true });
-  return v;
 }
 
 function l2normalize(v: number[]): Float32Array {

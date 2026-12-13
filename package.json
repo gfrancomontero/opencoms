@@ -17,7 +17,7 @@
     "build:web": "npm run build -w web",
     "build:app": "./scripts/build-app.sh",
     "build:helper": "swift build -c release --package-path native --product opencoms-helper",
-    "install:app": "./scripts/install.sh"
+    "dist": "./scripts/build-dmg.sh"
   },
   "devDependencies": {
     "concurrently": "^10.1.0",

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, pct, useJob, useData, type Status } from '../api';
+import { api, pct, useJob, type Status } from '../api';
 
 function Step({ n, title, ok, children }: { n: number; title: string; ok: boolean; children: React.ReactNode }) {
   return (
@@ -17,11 +17,21 @@ export default function Setup({ status, reload }: { status: Status; reload: () =
   const pull = useJob('pull');
   const profile = useJob('profile');
   const [err, setErr] = useState<string | null>(null);
-  const latest = useData<{ installed: string | null; latest: string | null }>('/api/setup/ollama-latest');
+  // Checking for a newer engine is the only network call here, and only on click.
+  const [latest, setLatest] = useState<string | null | undefined>(undefined);
+  const [checking, setChecking] = useState(false);
   const o = status.ollama;
   const modelsOk = o.running && o.chatModel.installed && o.embedModel.installed;
   const accessOk = status.access.blocked.length === 0 && (status.access.waiting ?? []).length === 0;
-  const outdated = latest.data?.latest && o.version && latest.data.latest !== o.version;
+  const outdated = !!latest && !!o.version && latest !== o.version;
+  const checkEngine = () => {
+    setChecking(true);
+    api
+      .get<{ latest: string | null }>('/api/setup/ollama-latest')
+      .then((r) => setLatest(r.latest))
+      .catch((e) => setErr(e.message))
+      .finally(() => setChecking(false));
+  };
 
   const run = (p: Promise<unknown>) => p.then(reload).catch((e) => setErr(e.message));
 
@@ -37,7 +47,7 @@ export default function Setup({ status, reload }: { status: Status; reload: () =
       <Step n={1} title="Everything stays on this Mac" ok={!!status.settings.firstRunComplete}>
         <ul className="checks">
           <li>The AI models run locally through Ollama. No document text is sent anywhere.</li>
-          <li>Your index and history live in <code>~/.opencoms</code>. No accounts, no tracking.</li>
+          <li>Your index and history live in <code>~/Library/Application Support/OpenComs</code>. No accounts, no tracking.</li>
           <li>Files are only moved after you approve them, never deleted. Duplicates go to the Trash, where you can put them back.</li>
           <li>The internet is used only to download or update the AI engine and models, and only when you click.</li>
         </ul>
@@ -48,20 +58,28 @@ export default function Setup({ status, reload }: { status: Status; reload: () =
         )}
       </Step>
 
-      <Step n={2} title="Local AI engine" ok={modelsOk && !outdated}>
+      <Step n={2} title="Local AI engine" ok={modelsOk}>
         <table className="kv">
           <tbody>
             <tr>
-              <td>Ollama</td>
+              <td>Engine</td>
               <td>
-                {o.running ? `Running, version ${o.version}` : 'Not running'}
-                {outdated && <span className="tag warn">Update available: {latest.data?.latest}</span>}
+                {o.running
+                  ? `Ollama ${o.version}, ${o.builtIn ? 'built into OpenComs' : 'already running on this Mac'}`
+                  : 'Not running'}
+                {latest === null && <span className="tag">Couldn't check for updates</span>}
+                {latest && !outdated && <span className="tag">Up to date</span>}
+                {outdated && (
+                  <span className="tag warn">
+                    Ollama {latest} is out{o.builtIn ? '; it comes with the next OpenComs version' : ''}
+                  </span>
+                )}
               </td>
               <td>
                 {!o.running && <button onClick={() => run(api.post('/api/setup/start-ollama'))}>Start</button>}
-                {outdated && (
-                  <button disabled={pull.running} onClick={() => run(api.post('/api/setup/upgrade-ollama'))}>
-                    Update Ollama
+                {o.running && (
+                  <button disabled={checking} onClick={checkEngine}>
+                    {checking ? 'Checking…' : 'Check for updates'}
                   </button>
                 )}
               </td>
@@ -84,7 +102,7 @@ export default function Setup({ status, reload }: { status: Status; reload: () =
             ))}
             <tr>
               <td>Helper</td>
-              <td>{status.helper ? 'Ready (PDF text, OCR, Trash)' : 'Missing. Rebuild the app with scripts/build-app.sh.'}</td>
+              <td>{status.helper ? 'Ready (PDF text, OCR, Trash)' : 'Missing from this copy of OpenComs. Download it again.'}</td>
               <td />
             </tr>
           </tbody>

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const HOME = os.homedir();
-export const DATA_DIR = process.env.OPENCOMS_DATA_DIR || path.join(HOME, '.opencoms');
+// Where a Mac app keeps its data (and where the App Store sandbox will put it later).
+export const DATA_DIR = process.env.OPENCOMS_DATA_DIR || path.join(HOME, 'Library', 'Application Support', 'OpenComs');
 export const DB_PATH = path.join(DATA_DIR, 'organizer.sqlite');
 export const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
 export const LOG_DIR = path.join(DATA_DIR, 'logs');

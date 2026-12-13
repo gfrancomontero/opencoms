@@ -9,7 +9,9 @@ import ServiceManagement
 import UserNotifications
 import WebKit
 
-let dataDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".opencoms")
+// Same folder the server uses: ~/Library/Application Support/OpenComs (overridable for testing).
+let dataDir: URL = ProcessInfo.processInfo.environment["OPENCOMS_DATA_DIR"].map { URL(fileURLWithPath: $0) }
+    ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("OpenComs")
 let privacyURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 
 final class ServerProcess: @unchecked Sendable {
@@ -20,15 +22,16 @@ final class ServerProcess: @unchecked Sendable {
     var onFailure: ((String) -> Void)?
     private var stopping = false
 
+    /// The Node.js runtime shipped inside the app; a system copy only for development builds.
     static func findNode() -> String? {
-        let candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node",
-                          NSHomeDirectory() + "/.volta/bin/node", "/usr/bin/node"]
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/node").path
+        let candidates = [bundled, "/opt/homebrew/bin/node", "/usr/local/bin/node"]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     func start() {
         guard let node = Self.findNode() else {
-            onFailure?("Node.js was not found. Install it with: brew install node")
+            onFailure?("This copy of OpenComs is incomplete (its engine is missing). Download OpenComs again.")
             return
         }
         let res = Bundle.main.resourceURL!
@@ -49,7 +52,10 @@ final class ServerProcess: @unchecked Sendable {
         var e = env
         e["OPENCOMS_HELPER"] = helper.path
         e["OPENCOMS_WEB_DIR"] = webDir.path
-        e["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        e["OPENCOMS_DATA_DIR"] = dataDir.path
+        let ollama = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ollama/ollama")
+        if FileManager.default.isExecutableFile(atPath: ollama.path) { e["OPENCOMS_OLLAMA"] = ollama.path }
+        e["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         // Folder reads can wait on macOS permission prompts; keep spare threads for everything else.
         e["UV_THREADPOOL_SIZE"] = "16"
         p.environment = e
@@ -80,7 +86,7 @@ final class ServerProcess: @unchecked Sendable {
                     self.restarts += 1
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.start() }
                 } else {
-                    self.onFailure?("The OpenComs engine stopped (exit \(proc.terminationStatus)). See ~/.opencoms/logs/server.log")
+                    self.onFailure?("The OpenComs engine stopped (exit \(proc.terminationStatus)). Choose Show Logs in the menu for details.")
                 }
             }
         }

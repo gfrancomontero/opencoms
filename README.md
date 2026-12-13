@@ -36,18 +36,18 @@ documents with Apple's on-device text recognition. Everything works in any langu
 
 ## Install
 
-Requirements: macOS 14+, Apple silicon recommended (16 GB+ RAM), Xcode Command Line Tools.
+Requirements: macOS 14 or later on Apple silicon (16 GB of memory or more recommended).
 
-```bash
-git clone https://github.com/gfrancomontero/opencoms.git && cd opencoms
-./scripts/install.sh
-```
+1. Open `OpenComs-<version>.dmg` and drag **OpenComs** onto **Applications**.
+2. Open OpenComs from Applications. It lives in the menu bar; choose **Open** to see the window.
+3. Give it access to your files: **System Settings › Privacy & Security › Full Disk Access › OpenComs**, then quit
+   OpenComs from the menu bar and open it again. The setup screen shows which folders are still blocked.
+4. On the setup screen, download the AI models (about 8 GB, once) and press **Learn my filing style**.
 
-The installer installs or updates Homebrew's `node` and `ollama`, downloads the models, builds `OpenComs.app` into
-`~/Applications`, and opens it.
+Everything it needs is inside the app: its own copies of Node.js and the Ollama engine. Nothing else gets installed.
+If Ollama is already running on your Mac, OpenComs uses it and shares its downloaded models.
 
-Then give it access to Documents: **System Settings › Privacy & Security › Full Disk Access › OpenComs**, and reopen
-the app. The setup screen walks you through this and shows which folders are still blocked.
+There are no published downloads yet; build the disk image yourself (see Development): `npm run dist`.
 
 ### Models
 
@@ -56,31 +56,38 @@ the app. The setup screen walks you through this and shows which folders are sti
 | Deciding where things go | `gemma4:12b` | `gemma4:e4b` (faster), `gemma4:26b-a4b` (more accurate) |
 | Understanding content | `qwen3-embedding:0.6b` (multilingual) | `embeddinggemma-2:270m`, `bge-m3` |
 
-The setup screen shows the installed Ollama version and offers updates (Homebrew), and re-pulls models to their newest
-version on request.
+The setup screen shows the engine version and checks for a newer one on request; a new engine ships with the next
+OpenComs build (each build bundles the newest Ollama release). Models are re-pulled to their newest version on request.
 
 Some networks block the servers Ollama downloads models from (Cloudflare R2): `ollama pull` then fails with
-`dial tcp …: i/o timeout`. When that happens, the setup screen and the installer download the same weights from the
+`dial tcp …: i/o timeout`. When that happens, the setup screen downloads the same weights from the
 official Google and Qwen pages on Hugging Face instead (for example `hf.co/google/gemma-4-12B-it-qat-q4_0-gguf`) and
-switch the setting to that name. You can also pull one yourself and enter its name in Settings.
+switch the setting to that name.
 
 ## Development
+
+Building needs Xcode (or its Command Line Tools) and Node.js 24+.
 
 ```bash
 npm install
 npm run build:helper     # Swift helper: PDF text, OCR, Trash, iCloud flags
-npm run dev              # server on :4545 (auto-restart) + UI on :5173
+npm run dev              # server on :4545 (auto-restart) + UI on :5173; uses Homebrew's Ollama if no app is running
 npm test                 # apply/undo/safety tests on throwaway folders
 npm run typecheck
-./scripts/build-app.sh   # build/OpenComs.app
+npm run build:app        # build/OpenComs.app, self-contained
+npm run dist             # build/OpenComs-<version>.dmg
 ```
+
+`build:app` downloads the newest official Node.js (nodejs.org) and Ollama (GitHub releases) builds, checks their SHA-256
+sums, and bundles their Apple silicon parts in `Contents/Helpers`; both keep their publishers' signatures. Downloads are
+cached in `build/cache`.
 
 Layout:
 
 ```
-native/   Swift: OpenComs (menu-bar app, starts the server, owns the privacy grant)
+native/   Swift: OpenComs (menu-bar app, starts the bundled server and engine, owns the privacy grant)
           opencoms-helper (PDFKit, Vision OCR, Finder Trash, iCloud/where-from metadata)
-server/   Node 24+ running TypeScript directly; built-in SQLite; no runtime npm dependencies
+server/   Node running TypeScript directly; built-in SQLite; no runtime npm dependencies
   scanner.ts     inventory of Desktop/Downloads (top level) and the library (full tree)
   profile.ts     folder cards + embeddings + the written filing rules
   classify.ts    shortlist folders by similarity, let the model pick, add guardrails
@@ -89,9 +96,11 @@ server/   Node 24+ running TypeScript directly; built-in SQLite; no runtime npm 
   learning.ts    your accept/edit/reject decisions → examples and rules
   watcher.ts     new-file suggestions
 web/      React UI shown inside the app window
+scripts/  build-app.sh, build-dmg.sh, fetch-runtimes.sh, make-icon.swift (draws the app icon)
 ```
 
-Data lives in `~/.opencoms` (`organizer.sqlite`, `settings.json`, `logs/`).
+Data lives in `~/Library/Application Support/OpenComs` (`organizer.sqlite`, `settings.json`, `logs/`). Models live
+where Ollama keeps them, `~/.ollama/models`.
 
 **Full Disk Access and rebuilds:** an ad-hoc signed build gets a new signature each time, so macOS asks again. To keep
 the grant, create a code-signing certificate named e.g. "OpenComs Local" in Keychain Access (Certificate Assistant ›

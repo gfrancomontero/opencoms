@@ -39,6 +39,7 @@ export interface Status {
   ollama: {
     running: boolean;
     version: string | null;
+    builtIn: boolean;
     chatModel: { name: string; installed: boolean };
     embedModel: { name: string; installed: boolean };
   };

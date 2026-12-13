@@ -10,14 +10,14 @@ npm run dev            # server (node --watch) + Vite UI with hot reload
 ```
 
 When running from a terminal, macOS attributes file access to your terminal app: grant it Full Disk Access to let
-the dev server read `~/Documents`. Set `OPENCOMS_DATA_DIR` to keep test data away from `~/.opencoms`.
+the dev server read `~/Documents`. Set `OPENCOMS_DATA_DIR` to keep test data away from `~/Library/Application Support/OpenComs`.
 
 ## Ground rules
 
 - **Never move a file without an approved op, and never without a journal entry first.** All filesystem changes go
   through `server/src/executor.ts`. Add a test in `server/test/executor.test.ts` for any new kind of change.
-- **No network calls at runtime** except to the local Ollama server, and to Homebrew/Ollama registry when the user
-  clicks an update button.
+- **No network calls at runtime** except to the local Ollama server, and to the model registries (Ollama, Hugging
+  Face) and GitHub's release list when the user clicks a download or update button.
 - **No runtime npm dependencies in the server.** It runs on Node's built-in TypeScript support, `node:sqlite` and
   `node:http`; the app bundle ships `server/src` as-is.
 - TypeScript must be erasable (no enums, namespaces or parameter properties); `npm run typecheck` enforces it.
@@ -35,5 +35,5 @@ model requires learning the filing style again (vectors are cached per model).
 ## Before a pull request
 
 ```bash
-npm run typecheck && npm test && ./scripts/build-app.sh
+npm run typecheck && npm test && npm run build:app
 ```
