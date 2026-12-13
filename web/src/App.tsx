@@ -1,220 +1,103 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import SecurityScreen from './components/SecurityScreen';
-import FolderSetup from './components/FolderSetup';
-import IndexingProgress from './components/IndexingProgress';
-import ChatView from './components/ChatView';
-import { fetchStatus, createEventSource, reindex } from './api';
+import { useEffect, useState } from 'react';
+import { seedJobs, useData, useLive, type Status } from './api';
+import Setup from './components/Setup';
+import Profile from './components/Profile';
+import PlanView from './components/PlanView';
+import History from './components/History';
+import SettingsView from './components/Settings';
+import ActivityBar from './components/ActivityBar';
 
-type Screen = 'loading' | 'security' | 'folder' | 'indexing' | 'chat';
+type Route = 'setup' | 'profile' | 'cleanup' | 'watch' | 'restructure' | 'history' | 'settings';
 
-interface LogEntry {
-  level: string;
-  message: string;
-  timestamp: number;
-}
-
-interface ProgressData {
-  phase: string;
-  current: number;
-  total: number;
-  file?: string;
-  message: string;
-}
-
-interface StatusData {
-  folder?: string;
-  firstRunComplete: boolean;
-  ollamaRunning: boolean;
-  embeddingModelReady: boolean;
-  fileCount: number;
-  chunkCount: number;
-  chatModel: string;
-  privacyMode: boolean;
+function currentRoute(): Route {
+  const r = window.location.hash.replace(/^#\/?/, '') as Route;
+  return (['setup', 'profile', 'cleanup', 'watch', 'restructure', 'history', 'settings'] as Route[]).includes(r) ? r : 'cleanup';
 }
 
 export default function App() {
-  const [screen, setScreen] = useState<Screen>('loading');
-  const [status, setStatus] = useState<StatusData | null>(null);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [progress, setProgress] = useState<ProgressData | null>(null);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [folder, setFolder] = useState('');
+  const [route, setRoute] = useState<Route>(currentRoute());
+  const live = useLive();
+  const { data: status, reload } = useData<Status>('/api/status');
 
-  // Fetch initial status
   useEffect(() => {
-    fetchStatus()
-      .then((data: StatusData) => {
-        setStatus(data);
-        if (!data.firstRunComplete) {
-          setScreen('security');
-        } else if (!data.folder) {
-          setScreen('folder');
-        } else if (data.fileCount === 0) {
-          setFolder(data.folder);
-          setScreen('indexing');
-        } else {
-          setFolder(data.folder);
-          setScreen('chat');
-        }
-      })
-      .catch(() => {
-        // Server not ready yet, retry
-        setTimeout(() => window.location.reload(), 2000);
-      });
+    const on = () => setRoute(currentRoute());
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
   }, []);
 
-  // SSE connection for real-time updates
+  // Refresh status whenever something finishes.
+  const doneKeys = Object.values(live.jobs).filter((j) => j.done).map((j) => j.job + j.message).join('|');
   useEffect(() => {
-    const es = createEventSource();
-
-    es.addEventListener('log', (e: MessageEvent) => {
-      const data = JSON.parse(e.data);
-      setLogs((prev) => [...prev.slice(-200), data]);
-    });
-
-    es.addEventListener('progress', (e: MessageEvent) => {
-      const data = JSON.parse(e.data);
-      setProgress(data);
-    });
-
-    es.addEventListener('status', (e: MessageEvent) => {
-      const data = JSON.parse(e.data);
-      setStatus((prev) => prev ? { ...prev, ...data } : data);
-    });
-
-    return () => es.close();
+    reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doneKeys]);
+  useEffect(() => {
+    const t = setInterval(reload, 15000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSecurityComplete = useCallback(() => {
-    setScreen('folder');
-  }, []);
+  useEffect(() => {
+    if (status?.jobs) seedJobs(status.jobs);
+  }, [status]);
 
-  const handleFolderSelected = useCallback((selectedFolder: string) => {
-    setFolder(selectedFolder);
-    setScreen('indexing');
-  }, []);
+  if (!status) return <div className="boot">Starting OpenComs…</div>;
 
-  const handleIndexingDone = useCallback(() => {
-    // Refresh status before going to chat
-    fetchStatus().then((data: StatusData) => {
-      setStatus(data);
-      setScreen('chat');
-    });
-  }, []);
+  const needsSetup =
+    !status.settings.firstRunComplete ||
+    !status.ollama.running ||
+    !status.ollama.chatModel.installed ||
+    !status.ollama.embedModel.installed ||
+    !status.helper ||
+    !status.profileReady;
+  const view: Route = needsSetup && route !== 'settings' ? 'setup' : route;
+  const go = (r: Route) => (window.location.hash = `/${r}`);
 
-  if (screen === 'loading') {
-    return (
-      <div className="app">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', color: 'var(--text-secondary)' }}>
-          Loading OpenComs...
-        </div>
-      </div>
-    );
-  }
+  const nav: Array<{ id: Route; label: string; badge?: number; hint: string }> = [
+    { id: 'cleanup', label: 'Tidy Desktop & Downloads', badge: status.pending.cleanup, hint: 'Phase 1–2' },
+    { id: 'watch', label: 'New files', badge: status.pending.watch, hint: status.watching ? 'Watching' : 'Off' },
+    { id: 'restructure', label: 'Tidy Documents', badge: status.pending.restructure, hint: 'Phase 4' },
+    { id: 'profile', label: 'How you file', hint: `${status.counts.libraryFolders} folders` },
+    { id: 'history', label: 'History & undo', hint: '' },
+    { id: 'settings', label: 'Settings', hint: '' },
+  ];
 
   return (
-    <div className="app">
-      <div className="header">
-        <div className="header-left">
-          <h1>OpenComs</h1>
-          {screen === 'chat' && (
-            <span className="header-badge">
-              Offline Ready
-            </span>
-          )}
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <span className="logo">◧</span> OpenComs
         </div>
-        <div className="header-right">
-          {screen === 'chat' && folder && (
-            <>
-              <button className="btn btn-secondary" onClick={() => setScreen('folder')} style={{ fontSize: 12, padding: '6px 12px' }}>
-                Change Folder
-              </button>
-              <button className="btn btn-secondary" onClick={() => { setLogs([]); setProgress(null); reindex(); setScreen('indexing'); }} style={{ fontSize: 12, padding: '6px 12px' }}>
-                Reindex
-              </button>
-            </>
+        <div className="private-pill" title="Models run on this Mac. Nothing is uploaded.">● Private · offline</div>
+        <nav>
+          {needsSetup && (
+            <button className={view === 'setup' ? 'active' : ''} onClick={() => go('setup')}>
+              <span>Set up</span>
+            </button>
           )}
-          <button className="advanced-toggle" onClick={() => setShowAdvanced(!showAdvanced)}>
-            {showAdvanced ? 'Hide Advanced' : 'Advanced'}
+          {nav.map((n) => (
+            <button key={n.id} className={view === n.id ? 'active' : ''} disabled={needsSetup && n.id !== 'settings'} onClick={() => go(n.id)}>
+              <span>{n.label}</span>
+              {n.badge ? <span className="badge">{n.badge}</span> : <small>{n.hint}</small>}
+            </button>
+          ))}
+        </nav>
+        {status.access.blocked.length > 0 && !needsSetup && (
+          <button className="warn-box" onClick={() => go('setup')}>
+            macOS is blocking {status.access.blocked.map((b) => b.split('/').pop()).join(', ')}. Fix it →
           </button>
-        </div>
-      </div>
-
-      {showAdvanced && status && (
-        <div className="advanced-panel">
-          <h3>Diagnostics</h3>
-          <div className="advanced-row">
-            <span className="advanced-label">Ollama</span>
-            <span>{status.ollamaRunning ? 'Running' : 'Stopped'}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Chat Model</span>
-            <span>{status.chatModel}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Embedding Model</span>
-            <span>{status.embeddingModelReady ? 'Ready' : 'Not downloaded'}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Folder</span>
-            <span>{status.folder || 'Not set'}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Files Indexed</span>
-            <span>{status.fileCount}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Chunks</span>
-            <span>{status.chunkCount}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Privacy Mode</span>
-            <span>{status.privacyMode ? 'Enabled' : 'Disabled'}</span>
-          </div>
-          <div className="advanced-row">
-            <span className="advanced-label">Data Location</span>
-            <span>~/.opencoms/</span>
-          </div>
-        </div>
-      )}
-
-      {screen === 'security' && (
-        <SecurityScreen onComplete={handleSecurityComplete} />
-      )}
-
-      {screen === 'folder' && (
-        <FolderSetup onFolderSelected={handleFolderSelected} />
-      )}
-
-      {screen === 'indexing' && (
-        <IndexingProgress
-          logs={logs}
-          progress={progress}
-          folder={folder}
-          onDone={handleIndexingDone}
-        />
-      )}
-
-      {screen === 'chat' && status && (
-        <ChatView
-          folder={folder}
-          fileCount={status.fileCount}
-          chunkCount={status.chunkCount}
-        />
-      )}
-
-      <div className="status-bar">
-        <span>
-          <span className={`status-dot ${status?.ollamaRunning ? 'green' : 'red'}`} />
-          {status?.ollamaRunning ? 'AI Ready' : 'AI Offline'}
-        </span>
-        {status?.folder && (
-          <span>{status.fileCount} files indexed</span>
         )}
-        <span style={{ marginLeft: 'auto' }}>
-          Nothing leaves your computer
-        </span>
-      </div>
+      </aside>
+      <main>
+        {view === 'setup' && <Setup status={status} reload={reload} />}
+        {view === 'profile' && <Profile />}
+        {view === 'cleanup' && <PlanView kind="cleanup" />}
+        {view === 'watch' && <PlanView kind="watch" watching={status.watching} reloadStatus={reload} />}
+        {view === 'restructure' && <PlanView kind="restructure" />}
+        {view === 'history' && <History />}
+        {view === 'settings' && <SettingsView status={status} reload={reload} />}
+      </main>
+      <ActivityBar />
     </div>
   );
 }

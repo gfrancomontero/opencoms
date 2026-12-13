@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/api': 'http://127.0.0.1:4545',
+      '/api': `http://127.0.0.1:${process.env.OPENCOMS_PORT || 4545}`,
     },
   },
   build: {
