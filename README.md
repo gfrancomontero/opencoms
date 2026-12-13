@@ -1,4 +1,4 @@
-# OpenComs
+# opencoms
 
 A Mac menu-bar app that learns how **you** file things and tidies your Desktop, Downloads and Documents to match, with
 AI that runs entirely on your Mac.
