@@ -62,8 +62,12 @@ use_model() { # remember a mirror name in OpenComs' settings: use_model chatMode
   node -e 'const fs=require("fs"),f=process.argv[1];let s={};try{s=JSON.parse(fs.readFileSync(f,"utf8"))}catch{};s[process.argv[2]]=process.argv[3];fs.writeFileSync(f,JSON.stringify(s,null,2))' \
     "$HOME/.opencoms/settings.json" "$1" "$2"
 }
+installed() { ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx -e "$1" -e "$1:latest"; }
 for m in "$EMBED_MODEL" "$CHAT_MODEL"; do
   done_ok=""
+  # Already here (under its own name or as the Hugging Face copy): nothing to download.
+  if installed "$m"; then ok "$m (already installed)"; continue; fi
+  if [ -n "$(mirror_for "$m")" ] && installed "$(mirror_for "$m")"; then ok "$m (already installed from Hugging Face)"; continue; fi
   for attempt in 1 2 3; do
     if ollama pull "$m"; then ok "$m"; done_ok=1; break; fi
     sleep 5
