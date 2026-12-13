@@ -46,7 +46,11 @@ export interface RootConfig {
   enabled: boolean;
 }
 
+/** What the person asked to sort: their whole computer (personal folders only) or one folder. */
+export type Scope = { kind: 'computer' } | { kind: 'folder'; path: string };
+
 export interface Settings {
+  scope: Scope | null;
   chatModel: string;
   embedModel: string;
   roots: RootConfig[];
@@ -59,6 +63,22 @@ export interface Settings {
   /** True while the rules are the model's own write-up (not edited by you). */
   filingRulesAuto: boolean;
   firstRunComplete: boolean;
+}
+
+/**
+ * "All of my computer": the folders people keep their own things in. Desktop and Downloads are
+ * where loose files land; the rest is the filing system. System and app folders are never included.
+ */
+export function computerRoots(): RootConfig[] {
+  const roots = defaultRoots();
+  const pictures = path.join(HOME, 'Pictures');
+  if (fs.existsSync(pictures)) roots.splice(3, 0, { path: pictures, role: 'library', enabled: true });
+  return roots;
+}
+
+/** One chosen folder: its own subfolders are the filing system, and only things inside it move. */
+export function folderRoots(dir: string): RootConfig[] {
+  return [{ path: dir, role: 'library', enabled: true }];
 }
 
 function defaultRoots(): RootConfig[] {
@@ -74,6 +94,7 @@ function defaultRoots(): RootConfig[] {
 
 function defaults(): Settings {
   return {
+    scope: null,
     chatModel: DEFAULT_CHAT_MODEL,
     embedModel: DEFAULT_EMBED_MODEL,
     roots: defaultRoots(),

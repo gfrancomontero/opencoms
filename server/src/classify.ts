@@ -87,7 +87,7 @@ Rules:
 - "keep" means leave it where it is (for example an active work file or something the user clearly keeps on the Desktop on purpose).
 - "trash" only for obvious leftovers such as installer disk images that were already used. Never for personal documents or photos.
 - Confidence: 0.9+ only when the destination is obvious; 0.5 or less when you are guessing.
-- The reason is one plain sentence, in English.`;
+- The reason is one short, friendly sentence to the person, saying what the item is and why it belongs there, for example "It's an Iberdrola electricity bill, and your other bills live here." In English.`;
 
 function fmtDate(ms: number): string {
   return ms ? new Date(ms).toISOString().slice(0, 10) : 'unknown';
@@ -106,8 +106,23 @@ function folderLine(f: FolderRow): string {
   return `${label(f.path)} — ${f.total_files} files${exts ? ` (${exts})` : ''}${ex ? `; e.g. ${ex}` : ''}`;
 }
 
+/** What happened to one item, for the live story the app tells while it works. */
+export type ClassifyResult =
+  | { kind: 'move'; dest: string; newName: string | null; confidence: number; reason: string }
+  | { kind: 'keep'; reason: string }
+  | { kind: 'duplicate'; of: string }
+  | { kind: 'unsure'; reason: string }
+  | { kind: 'skipped'; why: string }
+  | { kind: 'error'; why: string };
+
 export interface ClassifyOptions {
   planId: number;
+  /** Called once per item with the outcome. */
+  onResult?: (item: Item, result: ClassifyResult) => void;
+  /** Allow Trash suggestions (duplicates, used installers). Default true. */
+  allowTrash?: boolean;
+  /** Propose the To Sort folder for items the model can't place. Default true. */
+  unsureToSort?: boolean;
   /** Folders this item must not be proposed into (usually where it already is). */
   exclude?: (f: FolderRow) => boolean;
   job: string;
@@ -148,6 +163,7 @@ export async function classifyItems(items: Item[], opts: ClassifyOptions): Promi
     const skip = shouldSkip(it, pending, opts.minAgeMs ?? RECENT_MS);
     if (skip) {
       log.verbose(`Skipping ${it.name}: ${skip}`);
+      opts.onResult?.(it, { kind: 'skipped', why: skip });
       return;
     }
     progress({ job: opts.job, phase: 'item', current: seen++, total: items.length, message: `Looking at ${it.name}…` });
@@ -160,7 +176,12 @@ export async function classifyItems(items: Item[], opts: ClassifyOptions): Promi
       // Exact duplicates of something already filed: propose the Trash.
       if (item.kind === 'file') {
         const dups = await findDuplicates(item);
+        if (dups.length && opts.allowTrash === false) {
+          opts.onResult?.(it, { kind: 'duplicate', of: dups[0] });
+          return;
+        }
         if (dups.length) {
+          opts.onResult?.(it, { kind: 'duplicate', of: dups[0] });
           addOp(opts.planId, {
             type: 'trash', source: item.path, dest: null, new_name: null, confidence: 0.97,
             reason: `Exact copy of ${label(dups[0])}, which is already filed.`,
@@ -232,8 +253,9 @@ export async function classifyItems(items: Item[], opts: ClassifyOptions): Promi
         .join('\n');
 
       const ans = await chatJson<ModelAnswer>(SYSTEM, prompt, SCHEMA);
-      if (ans.action === 'keep') {
+      if (ans.action === 'keep' || (ans.action === 'trash' && opts.allowTrash === false)) {
         log.verbose(`${item.name}: keep (${ans.reason})`);
+        opts.onResult?.(it, { kind: 'keep', reason: ans.reason });
         return;
       }
 
@@ -252,7 +274,8 @@ export async function classifyItems(items: Item[], opts: ClassifyOptions): Promi
       }
 
       if (!dest) {
-        if (!sortTo) return;
+        opts.onResult?.(it, { kind: 'unsure', reason });
+        if (!sortTo || opts.unsureToSort === false) return;
         dest = sortTo;
         confidence = Math.min(confidence, 0.3);
         reason = `Not sure where this belongs, so it goes to ${label(sortTo)} for you to decide. (${reason})`;
@@ -283,7 +306,10 @@ export async function classifyItems(items: Item[], opts: ClassifyOptions): Promi
       if (rule && rule.dest === dest) confidence = Math.max(confidence, 0.92);
 
       const newName = ans.rename_to && item.kind === 'file' ? safeFileName(ans.rename_to, item.name) : null;
-      if (dest === item.parent && !newName) return;
+      if (dest === item.parent && !newName) {
+        opts.onResult?.(it, { kind: 'keep', reason });
+        return;
+      }
 
       addOp(opts.planId, {
         type: 'move', source: item.path, dest, new_name: newName, confidence, reason,
@@ -296,8 +322,10 @@ export async function classifyItems(items: Item[], opts: ClassifyOptions): Promi
         },
       });
       added++;
+      opts.onResult?.(it, { kind: 'move', dest, newName, confidence, reason });
     } catch (e: any) {
       log.warn(`Couldn't work out where ${it.name} goes: ${e.message}`);
+      opts.onResult?.(it, { kind: 'error', why: e.message });
     }
   };
   await pool(items, CONCURRENCY, one);

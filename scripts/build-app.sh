@@ -94,7 +94,6 @@ cat > "$C/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>LSRequiresNativeExecution</key><true/>
-  <key>LSUIElement</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHumanReadableCopyright</key><string>MIT License. Runs entirely on this Mac.</string>
   <key>NSDesktopFolderUsageDescription</key><string>OpenComs tidies the files on your Desktop.</string>

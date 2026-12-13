@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { getDb } from './db.ts';
-import { getSettings, updateSettings, isInside, enabledRoots, WEB_DIR, HF_MIRRORS, type Settings } from './config.ts';
+import { getSettings, updateSettings, isInside, enabledRoots, WEB_DIR, HF_MIRRORS, HOME, type Settings, type Scope } from './config.ts';
 import { bus, snapshot, exclusive, isRunning, cancel, progress } from './events.ts';
 import { log } from './logger.ts';
 import { Router, HttpError, sse } from './http.ts';
@@ -17,6 +19,7 @@ import { recordFeedback, learnedRules } from './learning.ts';
 import { startWatching, stopWatching, isWatching } from './watcher.ts';
 import { label, unlabel } from './paths.ts';
 import { blobToVec } from './db.ts';
+import { runSort, sortSnapshot, sortResults, isSorting } from './sort.ts';
 
 /** Run a long job in the background; the UI follows it through /api/events. */
 function background(job: string, fn: () => Promise<unknown>): { started: string } {
@@ -231,6 +234,45 @@ export function buildRouter(): Router {
   r.get('/api/history/:id', (req) => batchDetails(Number(req.params.id)).map((o) => ({ ...o, sourceLabel: label(o.source), destLabel: o.dest ? label(o.dest) : null })));
   r.post('/api/history/:id/undo', (req) => background('undo', () => undoBatch(Number(req.params.id))));
 
+  // ---- the sort flow (what the app's single screen uses) ----
+  r.get('/api/sort', () => {
+    const last = sortResults();
+    const waiting = last ? last.recommendations.filter((x) => x.status === 'proposed').length : 0;
+    return { ...sortSnapshot(), last: last ? { planId: last.planId, waiting, scope: last.scope } : null };
+  });
+  r.post('/api/sort', (req) => {
+    const scope = parseScope(req.body?.scope);
+    if (isSorting() || isRunning('sort')) throw new HttpError(409, 'Already sorting.');
+    void exclusive('sort', () => runSort(scope)).catch((e) => log.error(`Sort failed: ${e.message}`));
+    return { started: true };
+  });
+  r.post('/api/sort/stop', () => {
+    cancel('sort');
+    return { ok: true };
+  });
+  r.get('/api/sort/results', () => sortResults() ?? { recommendations: [], unsure: [], checked: 0 });
+  r.post('/api/sort/move', async (req) => {
+    const ids: number[] = Array.isArray(req.body?.ids) ? req.body.ids.map(Number) : [];
+    const results = sortResults();
+    if (!results) throw new HttpError(400, 'Nothing to move yet.');
+    const movable = new Set(results.recommendations.filter((x) => x.status === 'proposed' || x.status === 'undone').map((x) => x.id));
+    const chosen = ids.filter((id) => movable.has(id));
+    if (!chosen.length) throw new HttpError(400, 'Those files were already moved.');
+    const out = await serially(async () => {
+      for (const id of chosen) updateOp(id, { status: 'approved', error: null });
+      return applyOps(chosen);
+    });
+    return { ...out, results: sortResults(results.planId) };
+  });
+  r.post('/api/sort/undo', async (req) => {
+    const batchId = Number(req.body?.batchId);
+    if (!batchId) throw new HttpError(400, 'Which move should be undone?');
+    const out = await serially(() => undoBatch(batchId));
+    // Undone suggestions become suggestions again, so they can be moved later.
+    getDb().prepare("UPDATE ops SET status = 'proposed', batch_id = NULL WHERE batch_id = ? AND status = 'undone'").run(batchId);
+    return { ...out, results: sortResults() };
+  });
+
   r.post('/api/reveal', (req) => {
     const p = String(req.body?.path || '');
     if (!enabledRoots().some((x) => isInside(p, x.path))) throw new HttpError(400, 'Not in a managed folder');
@@ -250,4 +292,33 @@ function rememberRejection(op: Op): void {
     name: op.meta.name, ext: op.meta.ext ?? '', whereFrom: op.meta.whereFrom,
     proposedDest: op.dest, finalDest: null, decision: 'rejected', vector: row ? blobToVec(row.vector) : null,
   });
+}
+
+/** Moves and undos run one at a time, in the order they were asked for. */
+let queue: Promise<unknown> = Promise.resolve();
+function serially<T>(fn: () => Promise<T>): Promise<T> {
+  const next = queue.then(fn, fn);
+  queue = next.catch(() => {});
+  return next;
+}
+
+const NEVER_SORT = ['/', '/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/private', '/opt', '/Volumes'];
+
+function parseScope(raw: any): Scope {
+  if (raw?.kind === 'computer') return { kind: 'computer' };
+  if (raw?.kind === 'folder' && typeof raw.path === 'string') {
+    const p = path.resolve(raw.path);
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      throw new HttpError(400, 'That folder no longer exists.');
+    }
+    if (!st.isDirectory()) throw new HttpError(400, 'Please choose a folder, not a file.');
+    if (NEVER_SORT.includes(p) || p === HOME || isInside(p, path.join(HOME, 'Library')) || /\.(app|photoslibrary|bundle)$/i.test(p)) {
+      throw new HttpError(400, 'That’s a system folder. Choose one of your own folders, or sort your whole computer.');
+    }
+    return { kind: 'folder', path: p };
+  }
+  throw new HttpError(400, 'Choose what to sort first.');
 }

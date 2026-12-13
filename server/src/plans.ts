@@ -1,6 +1,6 @@
 import { getDb } from './db.ts';
 
-export type PlanKind = 'cleanup' | 'restructure' | 'watch';
+export type PlanKind = 'cleanup' | 'restructure' | 'watch' | 'sort';
 export type OpType = 'move' | 'merge' | 'flatten' | 'trash' | 'rmdir';
 export type OpStatus = 'proposed' | 'approved' | 'rejected' | 'applied' | 'failed' | 'undone' | 'stale';
 

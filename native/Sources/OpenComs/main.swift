@@ -1,11 +1,10 @@
-// OpenComs menu-bar app.
+// OpenComs: one window, one job.
 //
-// Starts the local Node server (bundled in Contents/Resources/server), shows the UI in a
-// native window, and owns the macOS privacy grant (Full Disk Access) so the server it
-// launches can read Documents, Desktop and Downloads. Nothing here talks to the internet.
+// Starts the bundled engine (Node server + Ollama), shows the interface in a translucent native
+// window, and provides the bits a web page can't: the folder picker, Finder, notifications and
+// the macOS privacy grant. Nothing here talks to the internet.
 
 import AppKit
-import ServiceManagement
 import UserNotifications
 import WebKit
 
@@ -109,24 +108,26 @@ final class ServerProcess: @unchecked Sendable {
     }
 }
 
-@MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDelegate {
-    let server = ServerProcess()
-    var statusItem: NSStatusItem!
-    var window: NSWindow?
-    var webView: WKWebView?
-    var watchItem: NSMenuItem!
-    var loginItem: NSMenuItem!
-    var pollTimer: Timer?
-    var lastWatchPending = 0
-    var watching = false
-    var openOnReady = true
 
+/// The strip under the traffic lights: drags the window (the web view would otherwise swallow the clicks).
+final class TitlebarDragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { window?.performZoom(nil) } else { window?.performDrag(with: event) }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler, NSWindowDelegate {
+    let server = ServerProcess()
+    var window: NSWindow!
+    var webView: WKWebView!
     var signalSources: [DispatchSourceSignal] = []
+    static let titlebarHeight: CGFloat = 52
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-        // Quit cleanly (and stop the server) on kill/Ctrl-C too, not only from the menu.
+        NSApp.setActivationPolicy(.regular)
+        // Quit cleanly (and stop the engine) on kill/Ctrl-C too, not only from the menu.
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -134,92 +135,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavi
             src.resume()
             signalSources.append(src)
         }
-        buildStatusItem()
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge]) { _, _ in }
+        buildMenu()
+        buildWindow()
 
         server.onReady = { [weak self] port in
-            guard let self else { return }
-            if self.openOnReady { self.openWindow(); self.openOnReady = false } else { self.webView?.reload() }
-            self.poll()
+            self?.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!))
         }
         server.onFailure = { [weak self] msg in self?.alert(msg) }
         server.start()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.poll() }
-        }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openWindow()
-        return true
-    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
         server.stop()
     }
 
-    // MARK: Menu bar
+    // MARK: Window
 
-    func buildStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "tray.full", accessibilityDescription: "OpenComs")
-        statusItem.button?.imagePosition = .imageLeading
+    func buildWindow() {
+        let config = WKWebViewConfiguration()
+        let ucc = WKUserContentController()
+        ucc.add(self, name: "opencoms")
+        // Lets the page know it runs inside the app (transparent background, native picker).
+        ucc.addUserScript(WKUserScript(
+            source: "window.__opencomsNative = true; document.documentElement.classList.add('native');",
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        config.userContentController = ucc
 
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.addItem(withTitle: "Open OpenComs", action: #selector(openWindow), keyEquivalent: "o")
-        menu.addItem(withTitle: "Tidy Desktop & Downloads…", action: #selector(openCleanup), keyEquivalent: "")
-        menu.addItem(.separator())
-        watchItem = menu.addItem(withTitle: "Watch for New Files", action: #selector(toggleWatch), keyEquivalent: "")
-        loginItem = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
-        menu.addItem(withTitle: "Grant Full Disk Access…", action: #selector(openPrivacy), keyEquivalent: "")
-        menu.addItem(withTitle: "Show Logs", action: #selector(showLogs), keyEquivalent: "")
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit OpenComs", action: #selector(quit), keyEquivalent: "q")
-        statusItem.menu = menu
-    }
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = self
+        web.setValue(false, forKey: "drawsBackground")
+        web.underPageBackgroundColor = .clear
+        web.allowsMagnification = false
+        if #available(macOS 13.3, *) { web.isInspectable = true }
+        web.loadHTMLString(Self.bootPage, baseURL: nil)
+        webView = web
 
-    func menuWillOpen(_ menu: NSMenu) {
-        watchItem.state = watching ? .on : .off
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-    }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.title = "OpenComs"
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        w.isMovableByWindowBackground = false
+        w.minSize = NSSize(width: 860, height: 640)
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        // An empty unified toolbar gives the traffic lights the roomier, modern inset.
+        let toolbar = NSToolbar(identifier: "main")
+        toolbar.showsBaselineSeparator = false
+        w.toolbar = toolbar
+        w.toolbarStyle = .unified
 
-    @objc func openWindow() { show(route: "") }
-    @objc func openCleanup() { show(route: "#/cleanup") }
+        let glass = NSVisualEffectView()
+        glass.material = .underWindowBackground
+        glass.blendingMode = .behindWindow
+        glass.state = .followsWindowActiveState
+        w.contentView = glass
 
-    func show(route: String) {
-        guard let port = server.port else { openOnReady = true; return }
-        let url = URL(string: "http://127.0.0.1:\(port)/\(route)")!
-        if window == nil {
-            let config = WKWebViewConfiguration()
-            let web = WKWebView(frame: .zero, configuration: config)
-            web.navigationDelegate = self
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1240, height: 820),
-                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                             backing: .buffered, defer: false)
-            w.title = "OpenComs"
-            w.titlebarAppearsTransparent = true
-            w.contentView = web
-            w.isReleasedWhenClosed = false
-            w.center()
-            w.setFrameAutosaveName("OpenComsMain")
-            window = w
-            webView = web
-            web.load(URLRequest(url: url))
-        } else if !route.isEmpty {
-            webView?.load(URLRequest(url: url))
-        }
-        NSApp.setActivationPolicy(.regular)
+        web.translatesAutoresizingMaskIntoConstraints = false
+        glass.addSubview(web)
+        let drag = TitlebarDragView()
+        drag.translatesAutoresizingMaskIntoConstraints = false
+        glass.addSubview(drag)
+        NSLayoutConstraint.activate([
+            web.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            web.topAnchor.constraint(equalTo: glass.topAnchor),
+            web.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+            drag.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 80),
+            drag.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            drag.topAnchor.constraint(equalTo: glass.topAnchor),
+            drag.heightAnchor.constraint(equalToConstant: Self.titlebarHeight - 16),
+        ])
+
+        w.setFrameAutosaveName("OpenComsMain")
+        if !w.setFrameUsingName("OpenComsMain") { w.center() }
+        window = w
+        w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
-            MainActor.assumeIsolated { _ = NSApp.setActivationPolicy(.accessory) }
-        }
     }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    /// Shown for the second or two before the engine is up.
+    static let bootPage = """
+    <html><body style="margin:0;height:100vh;display:grid;place-items:center;background:transparent;
+    font:500 13px -apple-system;color:rgba(128,128,128,.8);-webkit-user-select:none">
+    <div style="display:flex;gap:10px;align-items:center"><div style="width:14px;height:14px;border-radius:50%;
+    border:2px solid currentColor;border-right-color:transparent;animation:s 1s linear infinite"></div>Starting…</div>
+    <style>@keyframes s{to{transform:rotate(360deg)}}</style></body></html>
+    """
 
     // Open links that leave the local UI in the default browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-        if let url = action.request.url, url.host != "127.0.0.1", url.scheme != "about" {
+        if let url = action.request.url, let host = url.host, host != "127.0.0.1", url.scheme != "about" {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
@@ -227,65 +241,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavi
         decisionHandler(.allow)
     }
 
-    @objc func toggleWatch() {
-        api("/api/watch", body: ["enabled": !watching]) { [weak self] json in
-            self?.watching = (json?["watching"] as? Bool) ?? false
+    // MARK: Bridge to the page
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], let action = body["action"] as? String else { return }
+        switch action {
+        case "pickFolder": pickFolder()
+        case "reveal":
+            if let p = body["path"] as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+        case "openPrivacy": NSWorkspace.shared.open(privacyURL)
+        case "notify":
+            if !NSApp.isActive, let title = body["title"] as? String { notify(title: title, body: body["body"] as? String ?? "") }
+        default: break
         }
     }
 
-    @objc func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch {
-            alert("Couldn't change the login setting: \(error.localizedDescription)")
+    func pickFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Sort This Folder"
+        panel.message = "Choose a folder. OpenComs will only sort what’s inside it."
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        panel.beginSheetModal(for: window) { [weak self] response in
+            MainActor.assumeIsolated {
+                let path = response == .OK ? panel.url?.path : nil
+                self?.send(event: "opencoms:picked", detail: path.map { ["path": $0] } ?? ["cancelled": true])
+            }
         }
+    }
+
+    func send(event: String, detail: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: detail),
+              let json = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('\(event)', { detail: \(json) }))")
+    }
+
+    func notify(title: String, body: String) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+    }
+
+    // MARK: Menus
+
+    func buildMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let app = NSMenu()
+        app.addItem(withTitle: "About OpenComs", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide OpenComs", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let others = app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        others.keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit OpenComs", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = app
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let win = NSMenu(title: "Window")
+        win.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        win.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        win.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = win
+        main.addItem(windowItem)
+        NSApp.windowsMenu = win
+
+        let helpItem = NSMenuItem()
+        let help = NSMenu(title: "Help")
+        help.addItem(withTitle: "Grant Full Disk Access…", action: #selector(openPrivacy), keyEquivalent: "")
+        help.addItem(withTitle: "Show Logs", action: #selector(showLogs), keyEquivalent: "")
+        helpItem.submenu = help
+        main.addItem(helpItem)
+        NSApp.helpMenu = help
+
+        NSApp.mainMenu = main
     }
 
     @objc func openPrivacy() { NSWorkspace.shared.open(privacyURL) }
-
-    @objc func showLogs() {
-        NSWorkspace.shared.open(dataDir.appendingPathComponent("logs/server.log"))
-    }
-
-    @objc func quit() { NSApp.terminate(nil) }
-
-    // MARK: Status polling and notifications
-
-    func poll() {
-        api("/api/status", body: nil) { [weak self] json in
-            guard let self, let json else { return }
-            self.watching = (json["watching"] as? Bool) ?? false
-            let pending = json["pending"] as? [String: Int] ?? [:]
-            let watchPending = pending["watch"] ?? 0
-            let total = (pending["cleanup"] ?? 0) + watchPending
-            self.statusItem.button?.title = total > 0 ? " \(total)" : ""
-            if watchPending > self.lastWatchPending { self.notify(new: watchPending - self.lastWatchPending) }
-            self.lastWatchPending = watchPending
-        }
-    }
-
-    func notify(new: Int) {
-        let content = UNMutableNotificationContent()
-        content.title = "OpenComs"
-        content.body = new == 1 ? "A new file is ready to be filed." : "\(new) new files are ready to be filed."
-        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
-    }
-
-    func api(_ path: String, body: [String: Any]?, done: @escaping @MainActor ([String: Any]?) -> Void) {
-        guard let port = server.port else { done(nil); return }
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
-        if let body {
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        }
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            Task { @MainActor in done(json) }
-        }.resume()
-    }
+    @objc func showLogs() { NSWorkspace.shared.open(dataDir.appendingPathComponent("logs/server.log")) }
 
     func alert(_ message: String) {
         let a = NSAlert()

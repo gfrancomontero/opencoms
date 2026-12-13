@@ -76,7 +76,7 @@ export function hasModel(installed: string[], model: string): boolean {
 }
 
 /** Download (or refresh to the newest digest) a model, streaming progress to the UI. */
-export async function pullModel(model: string): Promise<void> {
+export async function pullModel(model: string, onTick?: (completed: number, total: number) => void): Promise<void> {
   const r = await fetch(`${OLLAMA_URL}/api/pull`, {
     method: 'POST',
     body: JSON.stringify({ model, stream: true }),
@@ -92,6 +92,7 @@ export async function pullModel(model: string): Promise<void> {
       if (!line.trim()) continue;
       const m = JSON.parse(line) as { status: string; total?: number; completed?: number; error?: string };
       if (m.error) throw new Error(m.error);
+      if (m.total) onTick?.(m.completed ?? 0, m.total);
       progress({
         job: 'pull',
         phase: 'tick',
@@ -147,18 +148,18 @@ export async function embed(texts: string[]): Promise<Float32Array[]> {
 }
 
 /** Ask the chat model for a JSON answer that must match `schema`. */
-export async function chatJson<T>(system: string, user: string, schema: object, numCtx = 8192): Promise<T> {
+export async function chatJson<T>(system: string, user: string, schema: object, numCtx = 8192, maxTokens?: number, timeoutMs = 180000): Promise<T> {
   const model = getSettings().chatModel;
   const r = await fetch(`${OLLAMA_URL}/api/chat`, {
     method: 'POST',
-    signal: AbortSignal.timeout(180000),
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       model,
       stream: false,
       think: false,
       format: schema,
       keep_alive: '15m',
-      options: { temperature: 0.1, num_ctx: numCtx },
+      options: { temperature: 0.1, num_ctx: numCtx, ...(maxTokens ? { num_predict: maxTokens } : {}) },
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -175,17 +176,17 @@ export async function chatJson<T>(system: string, user: string, schema: object, 
 }
 
 /** Plain-text answer (used for the filing-rules write-up). */
-export async function chatText(system: string, user: string, numCtx = 16384): Promise<string> {
+export async function chatText(system: string, user: string, numCtx = 16384, maxTokens = 900, timeoutMs = 300000): Promise<string> {
   const model = getSettings().chatModel;
   const r = await fetch(`${OLLAMA_URL}/api/chat`, {
     method: 'POST',
-    signal: AbortSignal.timeout(300000),
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
       model,
       stream: false,
       think: false,
       keep_alive: '15m',
-      options: { temperature: 0.2, num_ctx: numCtx },
+      options: { temperature: 0.2, num_ctx: numCtx, num_predict: maxTokens },
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -212,4 +213,35 @@ export async function adoptInstalledMirrors(): Promise<void> {
     }
   }
   if (Object.keys(changes).length) updateSettings(changes);
+}
+
+/**
+ * Make sure the engine is running and both models are on this Mac, downloading what's missing
+ * (from Hugging Face if Ollama's own servers are blocked). Reports in plain words.
+ */
+export async function ensureModels(say: (text: string) => void, onPct: (pct: number | null) => void): Promise<void> {
+  await ensureOllama();
+  await adoptInstalledMirrors();
+  const installed = await installedModels();
+  const s = getSettings();
+  const need = (['embedModel', 'chatModel'] as const).filter((k) => !hasModel(installed, s[k]));
+  if (!need.length) return;
+  say('Getting the AI ready. This happens only once and downloads about 8 GB, so it can take a while.');
+  for (const key of need) {
+    const model = getSettings()[key];
+    const what = key === 'chatModel' ? 'the model that decides where things go' : 'the model that reads your files';
+    say(`Downloading ${what}…`);
+    const tick = (c: number, t: number) => onPct(t ? Math.round((c / t) * 100) : null);
+    try {
+      await pullModel(model, tick);
+    } catch (err) {
+      const mirror = HF_MIRRORS[model];
+      if (!mirror || !isNetworkBlock(err)) throw err;
+      say("Ollama's download servers can't be reached from this network, so I'm getting the same model from Hugging Face instead.");
+      await pullModel(mirror, tick);
+      updateSettings({ [key]: mirror } as Partial<Settings>);
+    }
+    onPct(null);
+  }
+  say('The AI is ready, and from now on it works without the internet.');
 }

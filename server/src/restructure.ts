@@ -230,7 +230,7 @@ export async function planRestructure(): Promise<number> {
 }
 
 /** Sampled files that resemble another folder clearly more than their own. */
-async function findMisfiled(folders: FolderRow[], byPath: Map<string, FolderRow>, touched: Set<string>): Promise<Item[]> {
+export async function findMisfiled(folders: FolderRow[], byPath: Map<string, FolderRow>, touched: Set<string>): Promise<Item[]> {
   const rows = getDb()
     .prepare("SELECT * FROM items WHERE role = 'library' AND kind = 'file' AND depth >= 2 ORDER BY mtime DESC LIMIT 4000")
     .all() as unknown as Item[];

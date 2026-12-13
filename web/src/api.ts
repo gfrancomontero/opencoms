@@ -1,202 +1,162 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 
-export interface Progress {
-  job: string;
-  phase: string;
-  current: number;
+// ---------- types shared with the engine ----------
+
+export type Scope = { kind: 'computer' } | { kind: 'folder'; path: string };
+export type Tone = 'info' | 'look' | 'learn' | 'think' | 'move' | 'keep' | 'unsure' | 'warn' | 'done';
+export type Stage = 'prepare' | 'look' | 'learn' | 'check' | 'done';
+
+export interface StoryLine {
+  id: number;
+  at: number;
+  tone: Tone;
+  text: string;
+  detail?: string;
+}
+
+export interface SortState {
+  state: 'idle' | 'running' | 'done' | 'stopped' | 'error' | 'needs-access';
+  scope: Scope | null;
+  stage: Stage | null;
+  checked: number;
   total: number;
-  message: string;
-  done?: boolean;
-  error?: string;
-}
-
-export interface RootAccess {
-  path: string;
-  role: 'inbox' | 'library';
-  exists: boolean;
-  readable: boolean;
-  error?: string;
-}
-
-export interface RootConfig {
-  path: string;
-  role: 'inbox' | 'library';
-  enabled: boolean;
-}
-
-export interface Settings {
-  chatModel: string;
-  embedModel: string;
-  roots: RootConfig[];
-  toSortFolder: string;
-  watchEnabled: boolean;
-  autoApply: boolean;
-  filingRulesAuto: boolean;
-  firstRunComplete: boolean;
-}
-
-export interface Status {
-  ollama: {
-    running: boolean;
-    version: string | null;
-    builtIn: boolean;
-    chatModel: { name: string; installed: boolean };
-    embedModel: { name: string; installed: boolean };
-  };
-  helper: boolean;
-  access: { fullDiskAccess: boolean; roots: RootAccess[]; blocked: string[]; waiting: string[] };
-  counts: { inbox: number; libraryFiles: number; libraryFolders: number };
-  profileReady: boolean;
-  watching: boolean;
-  pending: { cleanup: number; restructure: number; watch: number };
-  jobs: Progress[];
-  settings: Settings;
-}
-
-export type OpStatus = 'proposed' | 'approved' | 'rejected' | 'applied' | 'failed' | 'undone' | 'stale';
-
-export interface Op {
-  id: number;
-  plan_id: number;
-  type: 'move' | 'merge' | 'flatten' | 'trash' | 'rmdir';
-  source: string;
-  dest: string | null;
-  new_name: string | null;
-  reason: string | null;
-  confidence: number;
-  status: OpStatus;
+  found: { files: number; folders: number } | null;
+  downloadPct: number | null;
+  planId: number | null;
+  blocked: string[];
   error: string | null;
-  sourceLabel: string;
-  destLabel: string | null;
-  meta: {
-    kind?: string;
-    name?: string;
-    ext?: string;
-    size?: number;
-    excerpt?: string;
-    whereFrom?: string;
-    duplicateOf?: string[];
-    candidates?: Array<{ path: string; label: string; score: number }>;
-    newFolder?: boolean;
-    rule?: string;
-    children?: string[];
-    category?: string;
-    originalDest?: string;
-  };
+  startedAt: number | null;
+  finishedAt: number | null;
 }
 
-export interface Plan {
+export interface Recommendation {
   id: number;
-  kind: 'cleanup' | 'restructure' | 'watch';
-  created_at: string;
-  status: string;
-  summary: string | null;
+  name: string;
+  kind: string;
+  ext: string;
+  size: number;
+  from: string[];
+  to: string[];
+  newName: string | null;
+  newFolder: boolean;
+  reason: string;
+  confidence: number;
+  status: 'proposed' | 'approved' | 'rejected' | 'applied' | 'failed' | 'undone' | 'stale';
+  batchId: number | null;
+  error: string | null;
+  path: string;
 }
 
-async function call<T>(method: string, url: string, body?: unknown): Promise<T> {
+export interface Results {
+  planId: number;
+  scope: Scope | null;
+  checked: number;
+  found: { files: number; folders: number } | null;
+  unsure: Array<{ name: string; from: string[] }>;
+  recommendations: Recommendation[];
+}
+
+// ---------- HTTP ----------
+
+async function call<T>(method: 'GET' | 'POST', url: string, body?: unknown): Promise<T> {
   const r = await fetch(url, {
     method,
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || r.statusText);
+  if (!r.ok) throw new Error((data as { error?: string }).error || r.statusText);
   return data as T;
 }
 
 export const api = {
   get: <T,>(url: string) => call<T>('GET', url),
-  post: <T,>(url: string, body: unknown = {}) => call<T>('POST', url, body),
+  post: <T,>(url: string, body?: unknown) => call<T>('POST', url, body ?? {}),
 };
 
-// ---- live events (one EventSource for the whole app) ----
+// ---------- live sort state (one shared stream) ----------
 
-type Listener = () => void;
-const listeners = new Set<Listener>();
-let jobs: Record<string, Progress> = {};
-let logs: Array<{ level: string; message: string; at: number }> = [];
-let tick = 0;
+interface Live {
+  connected: boolean;
+  loaded: boolean;
+  state: SortState | null;
+  story: StoryLine[];
+  last: { planId: number; waiting: number; scope: Scope | null } | null;
+}
+
+let live: Live = { connected: false, loaded: false, state: null, story: [], last: null };
+const listeners = new Set<() => void>();
+const publish = (patch: Partial<Live>) => {
+  live = { ...live, ...patch };
+  listeners.forEach((l) => l());
+};
+
 let source: EventSource | null = null;
-
-function notify() {
-  tick++;
-  for (const l of listeners) l();
+async function load() {
+  try {
+    const s = await api.get<{ state: SortState; story: StoryLine[]; last: Live['last'] }>('/api/sort');
+    publish({ state: s.state, story: s.story, last: s.last, loaded: true });
+  } catch {
+    // engine still starting; the stream's reconnect will retry
+  }
 }
 
 function connect() {
   if (source) return;
   source = new EventSource('/api/events');
-  source.onmessage = (ev) => {
-    const e = JSON.parse(ev.data);
-    if (e.type === 'progress') {
-      jobs = { ...jobs, [e.job]: e };
-      notify();
-    } else if (e.type === 'log') {
-      logs = [...logs.slice(-299), e];
-      notify();
-    } else if (e.type === 'changed' || e.type === 'suggestions') {
-      notify();
-    }
+  source.onopen = () => {
+    publish({ connected: true });
+    void load();
   };
-  source.onerror = () => {
-    source?.close();
-    source = null;
-    setTimeout(connect, 2000);
+  source.onerror = () => publish({ connected: false });
+  source.onmessage = (m) => {
+    const e = JSON.parse(m.data);
+    if (e.type === 'sort') publish({ state: e.state });
+    else if (e.type === 'story') {
+      if (live.story.some((l) => l.id === e.line.id)) return;
+      publish({ story: e.line.id === 1 ? [e.line] : [...live.story, e.line].slice(-400) });
+    }
   };
 }
 
-/** Fill in jobs that were already running before this window connected. */
-export function seedJobs(list: Progress[]) {
-  let changed = false;
-  for (const p of list) {
-    if (!jobs[p.job]) {
-      jobs = { ...jobs, [p.job]: p };
-      changed = true;
-    }
-  }
-  if (changed) notify();
-}
-
-function subscribe(l: Listener) {
+function subscribe(l: () => void) {
   connect();
   listeners.add(l);
   return () => listeners.delete(l);
 }
 
-/** Re-renders whenever any server event arrives. */
-export function useLive() {
-  useSyncExternalStore(subscribe, () => tick);
-  return { jobs, logs };
+export function useLive(): Live {
+  return useSyncExternalStore(subscribe, () => live);
 }
 
-/** The progress of one job; `finished` flips each time it completes so views can reload. */
-export function useJob(job: string) {
-  const { jobs } = useLive();
-  const p = jobs[job];
-  const running = !!p && !p.done;
-  return { progress: p, running, finishedKey: p?.done ? `${job}:${p.message}` : '' };
+export function refreshLive() {
+  return load();
 }
 
-export function useData<T>(url: string | null, deps: unknown[] = []) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [n, setN] = useState(0);
+/** Optimistically show "running" right after Go, before the engine's first event arrives. */
+export function markStarting(scope: Scope) {
+  publish({
+    story: [],
+    state: {
+      state: 'running', scope, stage: 'prepare', checked: 0, total: 0, found: null, downloadPct: null,
+      planId: null, blocked: [], error: null, startedAt: Date.now(), finishedAt: null,
+    },
+  });
+}
+
+/** The current time, re-rendering every `ms` while `active`. */
+export function useNow(ms = 1000, active = true): number {
+  const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    if (!url) return;
-    let live = true;
-    api
-      .get<T>(url)
-      .then((d) => live && (setData(d), setError(null)))
-      .catch((e) => live && setError(e.message));
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, n, ...deps]);
-  return { data, error, reload: () => setN((x) => x + 1), setData };
+    if (!active) return;
+    const t = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(t);
+  }, [ms, active]);
+  return now;
 }
 
-export function pct(p?: Progress) {
-  if (!p || !p.total) return null;
-  return Math.max(0, Math.min(100, Math.round((p.current / p.total) * 100)));
+export function useTitle(title: string) {
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
 }

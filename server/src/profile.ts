@@ -1,3 +1,4 @@
+import { log } from './logger.ts';
 import path from 'node:path';
 import { getDb, tx, vecToBlob, blobToVec } from './db.ts';
 import { enabledRoots, getSettings, updateSettings } from './config.ts';
@@ -165,9 +166,14 @@ export async function buildProfile(): Promise<{ folders: number }> {
   });
 
   progress({ job: 'profile', phase: 'rules', current: 0, total: 1, message: 'Writing down how you file…' });
-  const rules = await writeFilingRules();
-  const s = getSettings();
-  if (!s.filingRules || s.filingRulesAuto) updateSettings({ filingRules: rules, filingRulesAuto: true });
+  // The written rules help but aren't essential: if the model is too slow, carry on with the folder map alone.
+  try {
+    const rules = await writeFilingRules();
+    const s = getSettings();
+    if (!s.filingRules || s.filingRulesAuto) updateSettings({ filingRules: rules, filingRulesAuto: true });
+  } catch (e: any) {
+    log.warn(`Skipped writing filing rules: ${e.message}`);
+  }
 
   progress({ job: 'profile', phase: 'done', current: candidates.length, total: candidates.length, message: `Learned your filing style from ${candidates.length} folders.`, done: true });
   return { folders: candidates.length };
@@ -210,7 +216,7 @@ async function writeFilingRules(): Promise<string> {
     `${c.looseInRoot} files sit loose at the top of a library folder.`,
     '',
     'Folder outline (path — file count, types, examples):',
-    outline(),
+    outline(110),
   ].join('\n');
-  return chatText(system, user);
+  return chatText(system, user, 12288, 900, 240000);
 }

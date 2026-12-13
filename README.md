@@ -1,26 +1,24 @@
 # opencoms
 
-A Mac menu-bar app that learns how **you** file things and tidies your Desktop, Downloads and Documents to match, with
-AI that runs entirely on your Mac.
+OpenComs understands the way you organize your files on your Mac, and sorts whichever files are in the wrong place.
+Bye bye mess. The AI runs entirely on your Mac.
 
 - **Offline and private.** A local model (via [Ollama](https://ollama.com)) does the thinking. No document text leaves
-  the machine; no accounts, no telemetry. The internet is only used to install or update the engine and models, when
-  you ask.
-- **Learns your system, doesn't impose one.** It studies your existing folder tree (hierarchy, naming habits like date
-  prefixes, what lives where) and writes your filing rules down in plain English. You can edit them.
-- **Suggests, never surprises.** Every move is a suggestion with a reason and a confidence score. Nothing happens until
-  you approve it. Nothing is deleted: duplicates go to the Trash with "Put Back" intact.
-- **Undo everything.** Every change is journaled before it happens; any batch can be reversed from History, even after a
-  crash.
+  the machine; no accounts, no telemetry. The internet is only used once, to download the AI.
+- **Learns your system, doesn't impose one.** It studies your existing folders (how deep they go, naming habits like
+  date prefixes, what lives where) and tells you what it noticed.
+- **Suggests, never surprises.** Every move comes with a plain-English reason. Nothing moves until you press
+  **Move now** or **Move all**.
+- **Undo everything.** Every move is journaled before it happens, and any of them can be undone.
 
-## What it does
+## How it works
 
-| | |
-|---|---|
-| **Tidy Desktop & Downloads** | Each loose file or folder gets a destination in your library, optionally a rename that matches the folder's naming convention, and a reason. Exact duplicates of already-filed files are offered for the Trash. Unsure items go to `Documents/To Sort`. |
-| **New files** | With watching on, new arrivals get a suggestion about a minute after they land, plus a notification. Once you've confirmed the same kind of decision 3 times, OpenComs can file those automatically (off by default). |
-| **Tidy Documents** | Finds empty folders, `Taxes/Taxes` nesting, duplicate folders (`Factura` vs `Facturas`), folder names that break their siblings' pattern, loose files at the top level, and documents that look misfiled. |
-| **How you file** | The learned profile: statistics, editable filing rules, rules learned from your decisions, and a folder outline. |
+1. **Choose what to sort:** *All of my computer* (Desktop, Downloads, Documents, Pictures and iCloud Drive; never
+   system files) or *A folder I choose* (only what's inside that folder).
+2. **Go.** OpenComs looks around, learns how you file, and checks the files that look out of place, telling you what
+   it's doing as it goes.
+3. **Review.** Each suggestion shows the file, where it is now, where it should go (and a better name, if it has one)
+   and why. Move them one by one or all at once, and undo any of them.
 
 It reads text from PDFs, Word, Pages/Numbers/Keynote previews, Excel and PowerPoint, and reads screenshots and photos of
 documents with Apple's on-device text recognition. Everything works in any language the models know (Spanish and English included).
@@ -39,10 +37,9 @@ documents with Apple's on-device text recognition. Everything works in any langu
 Requirements: macOS 14 or later on Apple silicon (16 GB of memory or more recommended).
 
 1. Open `OpenComs-<version>.dmg` and drag **OpenComs** onto **Applications**.
-2. Open OpenComs from Applications. It lives in the menu bar; choose **Open** to see the window.
-3. Give it access to your files: **System Settings › Privacy & Security › Full Disk Access › OpenComs**, then quit
-   OpenComs from the menu bar and open it again. The setup screen shows which folders are still blocked.
-4. On the setup screen, download the AI models (about 8 GB, once) and press **Learn my filing style**.
+2. Open OpenComs from Applications, choose what to sort and press **Go**.
+3. The first time, it downloads the AI (about 8 GB, once). If macOS blocks a folder, OpenComs shows you how to turn on
+   **System Settings › Privacy & Security › Full Disk Access › OpenComs**.
 
 Everything it needs is inside the app: its own copies of Node.js and the Ollama engine. Nothing else gets installed.
 If Ollama is already running on your Mac, OpenComs uses it and shares its downloaded models.
@@ -85,16 +82,17 @@ cached in `build/cache`.
 Layout:
 
 ```
-native/   Swift: OpenComs (menu-bar app, starts the bundled server and engine, owns the privacy grant)
+native/   Swift: OpenComs (the app window, folder picker and privacy grant; starts the bundled server and engine)
           opencoms-helper (PDFKit, Vision OCR, Finder Trash, iCloud/where-from metadata)
 server/   Node running TypeScript directly; built-in SQLite; no runtime npm dependencies
   scanner.ts     inventory of Desktop/Downloads (top level) and the library (full tree)
   profile.ts     folder cards + embeddings + the written filing rules
   classify.ts    shortlist folders by similarity, let the model pick, add guardrails
-  restructure.ts library clean-up suggestions (phase 4)
+  restructure.ts finds misfiled documents in your library
   executor.ts    journaled apply / undo
+  sort.ts        the one-button flow: scope, plain-English progress, recommendations
   learning.ts    your accept/edit/reject decisions → examples and rules
-  watcher.ts     new-file suggestions
+  watcher.ts     new-file suggestions (engine only; not in the interface yet)
 web/      React UI shown inside the app window
 scripts/  build-app.sh, build-dmg.sh, fetch-runtimes.sh, make-icon.swift (draws the app icon)
 ```
